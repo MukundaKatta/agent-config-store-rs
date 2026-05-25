@@ -1,0 +1,13 @@
+[package]
+name = "agent-config-store"
+version = "0.1.0"
+edition = "2021"
+description = "Key-value config store for LLM agents with typed accessors"
+license = "MIT"
+repository = "https://github.com/MukundaKatta/agent-config-store-rs"
+keywords = ["llm", "agent", "config", "settings", "store"]
+categories = ["development-tools"]
+exclude = ["target/*", ".github/*", "*.log"]
+
+[dependencies]
+serde_json = "1"
