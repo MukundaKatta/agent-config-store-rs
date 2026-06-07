@@ -1,1 +1,4 @@
 /target
+
+# Cargo.lock is conventionally not committed for library crates.
+Cargo.lock
