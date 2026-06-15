@@ -1,5 +1,12 @@
 /*!
-agent-config-store: typed key-value config store for LLM agents.
+agent-config-store: a typed key-value config store for LLM agents.
+
+Values are stored as [`serde_json::Value`] under string keys and read back
+through typed accessors ([`ConfigStore::get_str`], [`ConfigStore::get_int`], …)
+with optional defaults. It is meant for the common agent-runtime need of holding
+loosely-typed settings — model name, max turns, temperature, debug flags, and
+arbitrary nested data — in one place, while reading them out with the concrete
+type you expect at the call site.
 
 ```rust
 use agent_config_store::ConfigStore;
@@ -9,6 +16,24 @@ cfg.set("max_turns", 10i64);
 cfg.set("model", "claude-opus-4-7");
 assert_eq!(cfg.get_int("max_turns"), Some(10));
 assert_eq!(cfg.get_str("model"), Some("claude-opus-4-7"));
+
+// Defaulting accessors return your fallback when a key is missing
+// or stored with a different type.
+assert_eq!(cfg.get_int_or("retries", 3), 3);
+assert_eq!(cfg.get_str_or("model", "fallback"), "claude-opus-4-7");
+```
+
+Build a store directly from pairs, or merge/round-trip via JSON:
+
+```rust
+use agent_config_store::ConfigStore;
+
+let cfg = ConfigStore::from_iter([
+    ("model", serde_json::json!("claude-opus-4-7")),
+    ("max_turns", serde_json::json!(5)),
+]);
+let restored = ConfigStore::from_json(&cfg.to_json());
+assert_eq!(restored.get_int("max_turns"), Some(5));
 ```
 */
 
@@ -56,6 +81,20 @@ impl ConfigStore {
         self.data.get(key)?.as_bool()
     }
 
+    /// Get as a JSON array slice.
+    ///
+    /// Returns `None` if the key is absent or the stored value is not an array.
+    pub fn get_array(&self, key: &str) -> Option<&Vec<Value>> {
+        self.data.get(key)?.as_array()
+    }
+
+    /// Get as a JSON object map.
+    ///
+    /// Returns `None` if the key is absent or the stored value is not an object.
+    pub fn get_object(&self, key: &str) -> Option<&serde_json::Map<String, Value>> {
+        self.data.get(key)?.as_object()
+    }
+
     /// Get string with a default.
     pub fn get_str_or<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
         self.get_str(key).unwrap_or(default)
@@ -76,14 +115,41 @@ impl ConfigStore {
         self.get_bool(key).unwrap_or(default)
     }
 
+    /// Get the raw value for `key`, inserting `default` first if the key is absent.
+    ///
+    /// Returns a reference to the value now stored under `key`. Use this to read
+    /// a setting while guaranteeing it has a concrete value afterwards.
+    pub fn get_or_insert<V: Into<Value>>(&mut self, key: &str, default: V) -> &Value {
+        self.data
+            .entry(key.to_string())
+            .or_insert_with(|| default.into())
+    }
+
+    /// Like [`get_or_insert`](Self::get_or_insert) but the default is only
+    /// computed when the key is missing.
+    pub fn get_or_insert_with<V, F>(&mut self, key: &str, default: F) -> &Value
+    where
+        V: Into<Value>,
+        F: FnOnce() -> V,
+    {
+        self.data
+            .entry(key.to_string())
+            .or_insert_with(|| default().into())
+    }
+
     /// True if key exists.
     pub fn contains(&self, key: &str) -> bool {
         self.data.contains_key(key)
     }
 
-    /// Remove a key.
+    /// Remove a key, returning the value it held (if any).
     pub fn remove(&mut self, key: &str) -> Option<Value> {
         self.data.remove(key)
+    }
+
+    /// Remove all entries, leaving the store empty.
+    pub fn clear(&mut self) {
+        self.data.clear();
     }
 
     /// All keys (sorted).
@@ -93,9 +159,20 @@ impl ConfigStore {
         v
     }
 
+    /// Iterate over `(key, value)` pairs in arbitrary order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.data.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
     /// Number of entries.
-    pub fn len(&self) -> usize { self.data.len() }
-    pub fn is_empty(&self) -> bool { self.data.is_empty() }
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// True if the store holds no entries.
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
 
     /// Merge another store; other wins on conflict.
     pub fn merge(&mut self, other: &ConfigStore) {
@@ -106,7 +183,12 @@ impl ConfigStore {
 
     /// Serialize to JSON object.
     pub fn to_json(&self) -> Value {
-        Value::Object(self.data.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        Value::Object(
+            self.data
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        )
     }
 
     /// Load from a JSON object; ignores non-object input.
@@ -117,6 +199,32 @@ impl ConfigStore {
                 store.data.insert(k.clone(), v.clone());
             }
         }
+        store
+    }
+}
+
+impl<K, V> Extend<(K, V)> for ConfigStore
+where
+    K: Into<String>,
+    V: Into<Value>,
+{
+    /// Insert each `(key, value)` pair, overwriting existing keys.
+    fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) {
+        for (k, v) in iter {
+            self.data.insert(k.into(), v.into());
+        }
+    }
+}
+
+impl<K, V> FromIterator<(K, V)> for ConfigStore
+where
+    K: Into<String>,
+    V: Into<Value>,
+{
+    /// Build a store from an iterator of `(key, value)` pairs.
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
+        let mut store = Self::new();
+        store.extend(iter);
         store
     }
 }
@@ -169,7 +277,7 @@ mod tests {
         assert_eq!(c.get_str_or("k", "default"), "default");
         assert_eq!(c.get_int_or("k", 42), 42);
         assert_eq!(c.get_float_or("k", 1.0), 1.0);
-        assert_eq!(c.get_bool_or("k", false), false);
+        assert!(!c.get_bool_or("k", false));
     }
 
     #[test]
@@ -250,5 +358,94 @@ mod tests {
         c.set("arr", json!([1, 2, 3]));
         let v = c.get("arr").unwrap();
         assert_eq!(v[1], 2);
+    }
+
+    #[test]
+    fn get_array_and_object() {
+        let mut c = ConfigStore::new();
+        c.set("tools", json!(["search", "code"]));
+        c.set("limits", json!({"rpm": 60}));
+        c.set("model", "claude");
+
+        let arr = c.get_array("tools").unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0], "search");
+
+        let obj = c.get_object("limits").unwrap();
+        assert_eq!(obj.get("rpm").unwrap(), 60);
+
+        // Wrong type / missing key yields None rather than panicking.
+        assert_eq!(c.get_array("model"), None);
+        assert_eq!(c.get_object("model"), None);
+        assert_eq!(c.get_array("absent"), None);
+    }
+
+    #[test]
+    fn get_or_insert_inserts_when_absent() {
+        let mut c = ConfigStore::new();
+        assert_eq!(c.get_or_insert("max_turns", 8i64), &json!(8));
+        // Already present: existing value is kept, default ignored.
+        c.set("model", "claude");
+        assert_eq!(c.get_or_insert("model", "other"), &json!("claude"));
+        assert_eq!(c.get_str("model"), Some("claude"));
+        assert!(c.contains("max_turns"));
+    }
+
+    #[test]
+    fn get_or_insert_with_only_calls_on_miss() {
+        let mut c = ConfigStore::new();
+        c.set("present", 1i64);
+
+        let mut calls = 0;
+        c.get_or_insert_with("present", || {
+            calls += 1;
+            99i64
+        });
+        assert_eq!(calls, 0, "closure must not run when key exists");
+
+        c.get_or_insert_with("missing", || {
+            calls += 1;
+            42i64
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(c.get_int("missing"), Some(42));
+    }
+
+    #[test]
+    fn clear_empties_store() {
+        let mut c = ConfigStore::new();
+        c.set("a", 1i64);
+        c.set("b", 2i64);
+        assert_eq!(c.len(), 2);
+        c.clear();
+        assert!(c.is_empty());
+        assert_eq!(c.get_int("a"), None);
+    }
+
+    #[test]
+    fn iter_visits_all_pairs() {
+        let mut c = ConfigStore::new();
+        c.set("a", 1i64);
+        c.set("b", 2i64);
+        let mut pairs: Vec<(&str, i64)> = c.iter().map(|(k, v)| (k, v.as_i64().unwrap())).collect();
+        pairs.sort();
+        assert_eq!(pairs, vec![("a", 1), ("b", 2)]);
+    }
+
+    #[test]
+    fn from_iter_builds_store() {
+        let c = ConfigStore::from_iter([("model", json!("claude")), ("max_turns", json!(5))]);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c.get_str("model"), Some("claude"));
+        assert_eq!(c.get_int("max_turns"), Some(5));
+    }
+
+    #[test]
+    fn extend_overwrites_existing_keys() {
+        let mut c = ConfigStore::new();
+        c.set("x", 1i64);
+        c.extend([("x", json!(99)), ("y", json!(2))]);
+        assert_eq!(c.get_int("x"), Some(99));
+        assert_eq!(c.get_int("y"), Some(2));
     }
 }
